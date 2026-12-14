@@ -295,22 +295,26 @@ scene.add(dirLight);
 
 // Auto-fit camera to object
 function fitCameraToObject(camera, object, offset = 1.25) {
+    object.updateMatrixWorld(true);
     const boundingBox = new THREE.Box3();
     boundingBox.setFromObject(object);
     const center = boundingBox.getCenter(new THREE.Vector3());
     const size = boundingBox.getSize(new THREE.Vector3());
     
     const maxDim = Math.max(size.x, size.y, size.z);
+    if (maxDim <= 0) return;
+
     const fov = camera.fov * (Math.PI / 180);
     let cameraZ = Math.abs((maxDim / 2) / Math.tan(fov / 2));
     
     cameraZ *= offset;
     
-    camera.position.z = center.z + cameraZ;
+    camera.position.set(center.x, center.y, center.z + cameraZ);
     
     const minZ = boundingBox.min.z;
     const cameraToFarEdge = (minZ < 0) ? -minZ + cameraZ : cameraZ - minZ;
-    camera.far = cameraToFarEdge * 3;
+    camera.near = Math.max(0.1, cameraZ / 100);
+    camera.far = Math.max(100, cameraToFarEdge * 4);
     camera.updateProjectionMatrix();
     camera.lookAt(center);
 }
@@ -446,6 +450,9 @@ let targetObject = new THREE.Group();
 targetObject.rotation.x = -Math.PI / 2;
 imuPivot.add(targetObject);
 
+// Ripple Visualization state (must be declared before STL load & animate() run)
+let activeRipples = [];
+
 function applyGeometryToTarget(geometry, isShell) {
     geometry.computeVertexNormals();
     geometry.center();
@@ -463,6 +470,7 @@ function applyGeometryToTarget(geometry, isShell) {
     while(targetObject.children.length > 0){ 
         targetObject.remove(targetObject.children[0]); 
     }
+    activeRipples.length = 0;
     
     const mesh = new THREE.Mesh(geometry, material);
     targetObject.add(mesh);
@@ -612,8 +620,6 @@ function handleIMUData(event) {
 }
 
 // Ripple Visualization
-let activeRipples = [];
-
 function handleTapData(event) {
     const value = event.target.value;
     const tx = value.getFloat32(0, true);
