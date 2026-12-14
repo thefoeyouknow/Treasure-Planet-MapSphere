@@ -287,11 +287,18 @@ const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 renderer.setSize(container.clientWidth, container.clientHeight);
 container.appendChild(renderer.domElement);
 
-const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+const ambientLight = new THREE.AmbientLight(0xffffff, 0.55);
 scene.add(ambientLight);
-const dirLight = new THREE.DirectionalLight(0xffffff, 0.8);
-dirLight.position.set(10, 10, 10);
+const hemiLight = new THREE.HemisphereLight(0xffffff, 0x333344, 0.65);
+scene.add(hemiLight);
+const dirLight = new THREE.DirectionalLight(0xffffff, 1.0);
+dirLight.position.set(10, 15, 12);
 scene.add(dirLight);
+const fillLight = new THREE.DirectionalLight(0xffffff, 0.45);
+fillLight.position.set(-10, -8, -10);
+scene.add(fillLight);
+
+let currentModelRadius = 50.0;
 
 // Auto-fit camera to object
 function fitCameraToObject(camera, object, offset = 1.25) {
@@ -303,6 +310,7 @@ function fitCameraToObject(camera, object, offset = 1.25) {
     
     const maxDim = Math.max(size.x, size.y, size.z);
     if (maxDim <= 0) return;
+    currentModelRadius = maxDim / 2.0;
 
     const fov = camera.fov * (Math.PI / 180);
     let cameraZ = Math.abs((maxDim / 2) / Math.tan(fov / 2));
@@ -412,11 +420,17 @@ async function finishCalibrationMath() {
     ]);
     
     // Ensure perfect right-handed orthogonality: vZ = vX cross vY
-    let vZ_ortho = [
+    let vZ_ortho = norm([
         vX_ortho[1]*vY[2] - vX_ortho[2]*vY[1],
         vX_ortho[2]*vY[0] - vX_ortho[0]*vY[2],
         vX_ortho[0]*vY[1] - vX_ortho[1]*vY[0]
-    ];
+    ]);
+
+    // Verify orientation against Step 3's measured +Z vector while keeping det = +1
+    if (vZ && dot(vZ_ortho, vZ) < 0) {
+        vX_ortho = [-vX_ortho[0], -vX_ortho[1], -vX_ortho[2]];
+        vZ_ortho = [-vZ_ortho[0], -vZ_ortho[1], -vZ_ortho[2]];
+    }
     
     // Construct the 9 floats
     let buffer = new ArrayBuffer(36);
@@ -450,8 +464,27 @@ let targetObject = new THREE.Group();
 targetObject.rotation.x = -Math.PI / 2;
 imuPivot.add(targetObject);
 
-// Ripple Visualization state (must be declared before STL load & animate() run)
+// Ripple & 6-DOF orientation state (must be declared before STL load & animate() run)
 let activeRipples = [];
+let targetOrientationQuat = new THREE.Quaternion();
+let latestSensorQuat = new THREE.Quaternion();
+let yawOffsetQuat = new THREE.Quaternion();
+let hasOrientationUpdate = false;
+
+const recenterViewBtn = document.getElementById('recenter-view-btn');
+if (recenterViewBtn) {
+    recenterViewBtn.addEventListener('click', () => {
+        // Zero out horizontal yaw around world +Y while keeping pitch & roll locked to gravity
+        const fwd = new THREE.Vector3(0, 0, 1).applyQuaternion(latestSensorQuat);
+        const horizLen = Math.hypot(fwd.x, fwd.z);
+        if (horizLen > 0.05) {
+            const yaw = Math.atan2(fwd.x, fwd.z);
+            yawOffsetQuat.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -yaw);
+            targetOrientationQuat.copy(yawOffsetQuat).multiply(latestSensorQuat);
+            hasOrientationUpdate = true;
+        }
+    });
+}
 
 function applyGeometryToTarget(geometry, isShell) {
     geometry.computeVertexNormals();
@@ -461,14 +494,19 @@ function applyGeometryToTarget(geometry, isShell) {
     
     const material = new THREE.MeshStandardMaterial({ 
         color: isShell ? 0xcd7f32 : 0xaaaaaa, 
-        roughness: 0.5, 
-        metalness: 0.8,
+        roughness: 0.45, 
+        metalness: 0.45,
         wireframe: false
     });
     
     // Clear old meshes and ripples
     while(targetObject.children.length > 0){ 
         targetObject.remove(targetObject.children[0]); 
+    }
+    for (let i = activeRipples.length - 1; i >= 0; i--) {
+        imuPivot.remove(activeRipples[i].mesh);
+        activeRipples[i].mesh.geometry.dispose();
+        activeRipples[i].mesh.material.dispose();
     }
     activeRipples.length = 0;
     
@@ -512,7 +550,7 @@ stlUpload.addEventListener('change', (e) => {
             targetObject.remove(targetObject.children[0]); 
         }
         
-        const material = new THREE.MeshStandardMaterial({ color: 0xcd7f32, roughness: 0.5, metalness: 0.8 });
+        const material = new THREE.MeshStandardMaterial({ color: 0xcd7f32, roughness: 0.45, metalness: 0.45 });
         const mesh = new THREE.Mesh(geometry, material);
         targetObject.add(mesh);
         
@@ -523,18 +561,23 @@ stlUpload.addEventListener('change', (e) => {
 
 function animate() {
     requestAnimationFrame(animate);
+
+    // Smoothly track latest 6-DOF orientation at display refresh rate (60 FPS)
+    if (hasOrientationUpdate) {
+        imuPivot.quaternion.slerp(targetOrientationQuat, 0.35);
+    }
     
     // Expand and fade active ripples
     for (let i = activeRipples.length - 1; i >= 0; i--) {
         let ripple = activeRipples[i];
-        ripple.scale += 0.05;
-        ripple.opacity -= 0.02;
+        ripple.scale += 0.08;
+        ripple.opacity -= 0.025;
         
         ripple.mesh.scale.set(ripple.scale, ripple.scale, ripple.scale);
         ripple.mesh.material.opacity = ripple.opacity;
         
         if (ripple.opacity <= 0) {
-            targetObject.remove(ripple.mesh);
+            imuPivot.remove(ripple.mesh);
             ripple.mesh.geometry.dispose();
             ripple.mesh.material.dispose();
             activeRipples.splice(i, 1);
@@ -552,36 +595,44 @@ window.addEventListener('resize', () => {
 });
 
 // IMU Handling
-// Gravity vector maps to pitch and roll
+// 20-byte packet: [0..11] float32 gx, gy, gz (raw IMU g) + [12..19] int16 qw, qx, qy, qz (6-DOF fusion)
+// 12-byte fallback: [0..11] float32 gx, gy, gz (tilt-only)
 function handleIMUData(event) {
     const value = event.target.value;
+    if (value.byteLength < 12) return;
+
     const gx = value.getFloat32(0, true);
     const gy = value.getFloat32(4, true);
     const gz = value.getFloat32(8, true);
 
-    // Basic complementary or direct mapping
-    // If device rests flat on Y axis (as per seed doc),
-    // Gravity is [0, 1, 0].
-    
-    let mgx = gx, mgy = gy, mgz = gz;
-    
-    // Apply Calibration Matrix to map IMU to Physical Shell Frame
-    if (window.currentCalMatrix) {
-        let m = window.currentCalMatrix;
-        mgx = gx * m[0] + gy * m[1] + gz * m[2];
-        mgy = gx * m[3] + gy * m[4] + gz * m[5];
-        mgz = gx * m[6] + gy * m[7] + gz * m[8];
-    }
-    
-    // Up vector is opposite of gravity
-    let upVec = new THREE.Vector3(-mgx, -mgy, -mgz);
-    if (upVec.lengthSq() > 0.001) {
-        upVec.normalize();
-        let defaultUp = new THREE.Vector3(0, 1, 0);
-        let targetQuat = new THREE.Quaternion().setFromUnitVectors(defaultUp, upVec);
-        
-        // Slerp for smooth transition
-        imuPivot.quaternion.slerp(targetQuat, 0.2);
+    if (value.byteLength >= 20) {
+        const qw = value.getInt16(12, true) / 32767.0;
+        const qx = value.getInt16(14, true) / 32767.0;
+        const qy = value.getInt16(16, true) / 32767.0;
+        const qz = value.getInt16(18, true) / 32767.0;
+
+        if ((qw*qw + qx*qx + qy*qy + qz*qz) > 0.01) {
+            latestSensorQuat.set(qx, qy, qz, qw).normalize();
+            targetOrientationQuat.copy(yawOffsetQuat).multiply(latestSensorQuat);
+            hasOrientationUpdate = true;
+        }
+    } else {
+        // Legacy 12-byte tilt-only fallback (accelerometer proper acceleration points UP)
+        let mgx = gx, mgy = gy, mgz = gz;
+        if (window.currentCalMatrix) {
+            let m = window.currentCalMatrix;
+            mgx = gx * m[0] + gy * m[1] + gz * m[2];
+            mgy = gx * m[3] + gy * m[4] + gz * m[5];
+            mgz = gx * m[6] + gy * m[7] + gz * m[8];
+        }
+        let bodyUp = new THREE.Vector3(mgx, mgy, mgz);
+        if (bodyUp.lengthSq() > 0.001) {
+            bodyUp.normalize();
+            let worldUp = new THREE.Vector3(0, 1, 0);
+            latestSensorQuat.setFromUnitVectors(bodyUp, worldUp);
+            targetOrientationQuat.copy(yawOffsetQuat).multiply(latestSensorQuat);
+            hasOrientationUpdate = true;
+        }
     }
     
     // Calibration State Machine
@@ -628,20 +679,22 @@ function handleTapData(event) {
 
     if (Math.abs(tx) < 0.001 && Math.abs(ty) < 0.001 && Math.abs(tz) < 0.001) return; // Ignore zero init
 
-    // MCU radius is 10.0, ThreeJS radius is approx 1.5
-    const scale = 1.5 / 10.0;
+    // MCU shell radius is 10.0; scale dynamically to the loaded STL's actual radius
+    const scale = currentModelRadius / 10.0;
+    const innerR = currentModelRadius * 0.08;
+    const outerR = currentModelRadius * 0.13;
     
-    const geometry = new THREE.RingGeometry(0.1, 0.15, 32);
+    const geometry = new THREE.RingGeometry(innerR, outerR, 32);
     const material = new THREE.MeshBasicMaterial({ color: 0xffcc00, side: THREE.DoubleSide, transparent: true, opacity: 1.0 });
     const rippleMesh = new THREE.Mesh(geometry, material);
     
-    // The visual target coordinate
+    // Place on the sphere surface in imuPivot's Y-up shell frame (+X=LoopA, +Y=North, +Z=LoopB)
     rippleMesh.position.set(tx * scale, ty * scale, tz * scale);
     // Orient outward from origin
     rippleMesh.lookAt(new THREE.Vector3(tx * scale * 2, ty * scale * 2, tz * scale * 2));
     
-    // Attach to the rotating target object so it spins with the sphere!
-    targetObject.add(rippleMesh);
+    // Attach to imuPivot so it turns with the 3D shell
+    imuPivot.add(rippleMesh);
     
     activeRipples.push({ mesh: rippleMesh, scale: 1.0, opacity: 1.0 });
 }
